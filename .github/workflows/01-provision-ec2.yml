@@ -133,7 +133,7 @@ jobs:
             Group=ubuntu
             WorkingDirectory=/opt/flaskapp/current
             EnvironmentFile=/opt/flaskapp/.env
-            ExecStart=/opt/flaskapp/venv/bin/gunicorn --workers 2 --bind 127.0.0.1:5000 wsgi:app
+            ExecStart=/opt/flaskapp/venv/bin/gunicorn --workers 2 --bind 127.0.0.1:5000 run:app
             Restart=always
             RestartSec=5
 
