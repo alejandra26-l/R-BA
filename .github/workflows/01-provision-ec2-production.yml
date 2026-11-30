@@ -1,0 +1,181 @@
+name: 01 - Provision EC2 Production
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: provision-production
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    name: Provision Production Server
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Install and configure server
+        uses: appleboy/ssh-action@v1
+        env:
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          FLASK_SECRET_KEY: ${{ secrets.FLASK_SECRET_KEY }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          port: 22
+          timeout: 30s
+          command_timeout: 20m
+          envs: DB_NAME,DB_USER,DB_PASSWORD,FLASK_SECRET_KEY
+          script: |
+            set -e
+
+            echo "===== 1. Validando variables ====="
+            test -n "$DB_NAME"
+            test -n "$DB_USER"
+            test -n "$DB_PASSWORD"
+            test -n "$FLASK_SECRET_KEY"
+
+            case "$DB_NAME" in
+              *[!a-zA-Z0-9_]*)
+                echo "Nombre de base de datos no valido"
+                exit 1
+                ;;
+            esac
+
+            case "$DB_USER" in
+              *[!a-zA-Z0-9_]*)
+                echo "Usuario de base de datos no valido"
+                exit 1
+                ;;
+            esac
+
+            case "$DB_PASSWORD" in
+              *[!a-fA-F0-9]*)
+                echo "La contraseña DB debe ser hexadecimal"
+                exit 1
+                ;;
+            esac
+
+            case "$FLASK_SECRET_KEY" in
+              *[!a-fA-F0-9]*)
+                echo "La llave Flask debe ser hexadecimal"
+                exit 1
+                ;;
+            esac
+
+            echo "===== 2. Actualizando sistema ====="
+            sudo apt-get update
+
+            echo "===== 3. Instalando paquetes ====="
+            sudo apt-get install -y \
+              python3 \
+              python3-pip \
+              python3-venv \
+              mysql-server \
+              nginx \
+              ufw \
+              git
+
+            echo "===== 4. Iniciando MySQL y Nginx ====="
+            sudo systemctl enable mysql nginx
+            sudo systemctl start mysql nginx
+
+            echo "===== 5. Configurando base de datos ====="
+            sudo mysql <<SQL
+            CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\`;
+            CREATE USER IF NOT EXISTS '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASSWORD}';
+            ALTER USER '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASSWORD}';
+            GRANT ALL PRIVILEGES ON \`${DB_NAME}\`.* TO '${DB_USER}'@'localhost';
+            FLUSH PRIVILEGES;
+            SQL
+
+            echo "===== 6. Creando carpetas RentStyle ====="
+            sudo mkdir -p /opt/flaskapp/current
+            sudo mkdir -p /opt/flaskapp/backups
+            sudo mkdir -p /opt/flaskapp/logs
+            sudo chown -R ubuntu:ubuntu /opt/flaskapp
+
+            echo "===== 7. Creando entorno virtual ====="
+            if [ ! -d /opt/flaskapp/venv ]; then
+              sudo -u ubuntu python3 -m venv /opt/flaskapp/venv
+            fi
+
+            sudo chown -R ubuntu:ubuntu /opt/flaskapp/venv
+
+            echo "===== 8. Instalando Gunicorn ====="
+            sudo -u ubuntu /opt/flaskapp/venv/bin/pip install gunicorn
+
+            echo "===== 9. Creando archivo de variables ====="
+            sudo tee /opt/flaskapp/.env > /dev/null <<ENV
+            SECRET_KEY=${FLASK_SECRET_KEY}
+            MYSQL_USER=${DB_USER}
+            MYSQL_PASSWORD=${DB_PASSWORD}
+            MYSQL_HOST=localhost
+            MYSQL_PORT=3306
+            MYSQL_DATABASE=${DB_NAME}
+            ENV
+
+            sudo chown ubuntu:ubuntu /opt/flaskapp/.env
+            sudo chmod 600 /opt/flaskapp/.env
+
+            echo "===== 10. Creando servicio Flask ====="
+            sudo tee /etc/systemd/system/flaskapp.service > /dev/null <<'SERVICE'
+            [Unit]
+            Description=RentStyle Flask Application
+            After=network.target mysql.service
+
+            [Service]
+            User=ubuntu
+            Group=ubuntu
+            WorkingDirectory=/opt/flaskapp/current
+            EnvironmentFile=/opt/flaskapp/.env
+            ExecStart=/opt/flaskapp/venv/bin/gunicorn --workers 2 --bind 127.0.0.1:5000 wsgi:app
+            Restart=always
+            RestartSec=5
+
+            [Install]
+            WantedBy=multi-user.target
+            SERVICE
+
+            sudo systemctl daemon-reload
+            sudo systemctl enable flaskapp
+
+            echo "===== 11. Configurando Nginx ====="
+            sudo tee /etc/nginx/sites-available/flaskapp > /dev/null <<'NGINX'
+            server {
+                listen 80;
+                server_name _;
+
+                location / {
+                    proxy_pass http://127.0.0.1:5000;
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Real-IP $remote_addr;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                    proxy_set_header X-Forwarded-Proto $scheme;
+                }
+            }
+            NGINX
+
+            sudo rm -f /etc/nginx/sites-enabled/default
+            sudo ln -sf /etc/nginx/sites-available/flaskapp /etc/nginx/sites-enabled/flaskapp
+
+            echo "===== 12. Validando Nginx ====="
+            sudo nginx -t
+            sudo systemctl reload nginx
+
+            echo "===== 13. Configurando firewall ====="
+            sudo ufw allow OpenSSH
+            sudo ufw allow 80/tcp
+            sudo ufw allow 443/tcp
+            sudo ufw --force enable
+
+            echo "===== 14. Verificando servicios ====="
+            sudo systemctl is-active mysql
+            sudo systemctl is-active nginx
+
+            echo "===== 15. Provisionamiento terminado ====="
+            echo "Produccion queda preparada para el Pipeline 02."
+            echo "El servicio Flask aun no se inicia porque falta desplegar el codigo."
