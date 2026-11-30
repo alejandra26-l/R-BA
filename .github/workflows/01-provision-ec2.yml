@@ -101,8 +101,10 @@ jobs:
 
             echo "===== 7. Creando entorno virtual ====="
             if [ ! -d /opt/flaskapp/venv ]; then
-              sudo python3 -m venv /opt/flaskapp/venv
+              sudo -u ubuntu python3 -m venv /opt/flaskapp/venv
             fi
+
+            sudo chown -R ubuntu:ubuntu /opt/flaskapp/venv
 
             echo "===== 8. Instalando Gunicorn ====="
             sudo -u ubuntu /opt/flaskapp/venv/bin/pip install gunicorn
