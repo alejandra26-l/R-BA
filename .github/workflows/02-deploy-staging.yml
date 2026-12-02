@@ -1,0 +1,229 @@
+name: 02 - Deploy RentStyle Staging
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    environment: staging
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Validar secretos
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+        run: |
+          test -n "$SSH_PRIVATE_KEY"
+          test -n "$EC2_HOST"
+          test -n "$EC2_USER"
+          test -n "$CLOUDINARY_CLOUD_NAME"
+          test -n "$CLOUDINARY_API_KEY"
+          test -n "$CLOUDINARY_API_SECRET"
+          echo "Secretos requeridos disponibles."
+
+      - name: Preparar conexion SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/staging_key
+          chmod 600 ~/.ssh/staging_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+          ssh-keygen -F "$EC2_HOST" -f ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Preparar paquete de despliegue
+        run: |
+          tar -czf "$RUNNER_TEMP/rentstyle.tar.gz" \
+            --exclude=.git \
+            --exclude=.github \
+            --exclude=venv \
+            --exclude=.env \
+            --exclude=__pycache__ \
+            --exclude='*.pyc' \
+            -C "$GITHUB_WORKSPACE" .
+
+      - name: Preparar variables de Cloudinary
+        env:
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+        run: |
+          umask 077
+          printf 'CLOUDINARY_CLOUD_NAME=%s\n' "$CLOUDINARY_CLOUD_NAME" > "$RUNNER_TEMP/cloudinary.env"
+          printf 'CLOUDINARY_API_KEY=%s\n' "$CLOUDINARY_API_KEY" >> "$RUNNER_TEMP/cloudinary.env"
+          printf 'CLOUDINARY_API_SECRET=%s\n' "$CLOUDINARY_API_SECRET" >> "$RUNNER_TEMP/cloudinary.env"
+          chmod 600 "$RUNNER_TEMP/cloudinary.env"
+
+      - name: Enviar archivos al servidor
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          scp -i ~/.ssh/staging_key \
+            "$RUNNER_TEMP/rentstyle.tar.gz" \
+            "$EC2_USER@$EC2_HOST:/tmp/rentstyle-${GITHUB_SHA}.tar.gz"
+
+          scp -i ~/.ssh/staging_key \
+            "$RUNNER_TEMP/cloudinary.env" \
+            "$EC2_USER@$EC2_HOST:/tmp/rentstyle-cloudinary-${GITHUB_SHA}.env"
+
+      - name: Instalar aplicacion y desplegar
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/staging_key \
+            "$EC2_USER@$EC2_HOST" \
+            "bash -s -- '$GITHUB_SHA'" <<'REMOTE'
+
+          set -Eeuo pipefail
+
+          RELEASE_SHA="$1"
+          BASE="/opt/flaskapp"
+          RELEASE_DIR="$BASE/releases/$RELEASE_SHA"
+
+          echo "===== 1. Preparando version ====="
+
+          mkdir -p "$BASE/releases" "$BASE/backups" "$BASE/logs"
+          mkdir -p "$RELEASE_DIR"
+
+          tar -xzf "/tmp/rentstyle-$RELEASE_SHA.tar.gz" -C "$RELEASE_DIR"
+          rm -f "/tmp/rentstyle-$RELEASE_SHA.tar.gz"
+
+          sudo install -o ubuntu -g ubuntu -m 600 \
+            "/tmp/rentstyle-cloudinary-$RELEASE_SHA.env" \
+            "$BASE/cloudinary.env"
+
+          rm -f "/tmp/rentstyle-cloudinary-$RELEASE_SHA.env"
+
+          echo "===== 2. Instalando dependencias del sistema ====="
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            default-libmysqlclient-dev \
+            pkg-config \
+            python3-dev \
+            curl
+
+          echo "===== 3. Instalando dependencias Python ====="
+
+          "$BASE/venv/bin/pip" install --upgrade pip
+          "$BASE/venv/bin/pip" install python-dotenv
+          "$BASE/venv/bin/pip" install -r "$RELEASE_DIR/requirements.txt"
+
+          echo "===== 4. Validando archivos de entorno ====="
+
+          test -s "$BASE/.env"
+          test -s "$BASE/cloudinary.env"
+
+          echo "===== 5. Ejecutando migraciones ====="
+
+          cd "$RELEASE_DIR"
+
+          "$BASE/venv/bin/python" -c '
+          import sys
+          from dotenv import load_dotenv
+
+          load_dotenv("/opt/flaskapp/.env", override=True)
+          load_dotenv("/opt/flaskapp/cloudinary.env", override=True)
+
+          from flask.cli import main
+          sys.argv = ["flask", "--app", "run", "db", "upgrade"]
+          main()
+          '
+
+          echo "===== 6. Configurando Gunicorn ====="
+
+          sudo tee /etc/systemd/system/flaskapp.service > /dev/null <<'SERVICE'
+          [Unit]
+          Description=RentStyle Flask Application
+          After=network.target mysql.service
+
+          [Service]
+          User=ubuntu
+          Group=ubuntu
+          WorkingDirectory=/opt/flaskapp/current
+          EnvironmentFile=/opt/flaskapp/.env
+          EnvironmentFile=/opt/flaskapp/cloudinary.env
+          ExecStart=/opt/flaskapp/venv/bin/gunicorn --workers 2 --bind 127.0.0.1:5000 run:app
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          SERVICE
+
+          sudo systemctl daemon-reload
+          sudo systemctl enable flaskapp
+
+          echo "===== 7. Activando nueva version ====="
+
+          PREVIOUS_RELEASE="$(readlink "$BASE/current" 2>/dev/null || true)"
+
+          if [ -d "$BASE/current" ] && [ ! -L "$BASE/current" ]; then
+            rmdir "$BASE/current"
+          fi
+
+          ln -sfn "$RELEASE_DIR" "$BASE/current.new"
+          mv -Tf "$BASE/current.new" "$BASE/current"
+
+          echo "===== 8. Reiniciando servicios ====="
+
+          sudo systemctl restart flaskapp
+          sudo systemctl reload nginx
+
+          echo "===== 9. Verificando API ====="
+
+          HEALTHY=0
+
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1/; then
+              HEALTHY=1
+              break
+            fi
+
+            echo "Esperando respuesta de Flask..."
+            sleep 2
+          done
+
+          if [ "$HEALTHY" -ne 1 ]; then
+            echo "ERROR: La API no respondio correctamente."
+
+            if [ -n "$PREVIOUS_RELEASE" ]; then
+              ln -sfn "$PREVIOUS_RELEASE" "$BASE/current.new"
+              mv -Tf "$BASE/current.new" "$BASE/current"
+              sudo systemctl restart flaskapp
+            fi
+
+            sudo systemctl status flaskapp --no-pager || true
+            sudo journalctl -u flaskapp -n 50 --no-pager || true
+
+            exit 1
+          fi
+
+          echo
+          echo "===== 10. Despliegue terminado ====="
+          sudo systemctl is-active flaskapp
+          sudo systemctl is-active nginx
+          echo "RentStyle Staging desplegado correctamente."
+
+          REMOTE
