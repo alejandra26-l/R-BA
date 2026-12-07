@@ -18,9 +18,7 @@ def _client_token(app):
 
 def test_unit01_crear_prenda_exitoso(client, app):
     with app.app_context():
-        cat = Categoria(nombre="Vestidos")
-        db.session.add(cat)
-        db.session.commit()
+        cat = Categoria.query.filter_by(nombre="Vestidos").first()
         cat_id = cat.idCategoria
 
     token = _admin_token(app)
